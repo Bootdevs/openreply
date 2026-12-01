@@ -1,3 +1,4 @@
+import type { Prisma } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
 import { generateReportShareSlug } from "@/lib/reports/share";
 import { TRACKED_LINK_ORDER } from "@/lib/tracking/link-order";
@@ -62,6 +63,9 @@ export async function duplicateCampaign({
       id: undefined,
       createdAt: undefined,
       updatedAt: undefined,
+      // A JSON column reads back as JsonValue but must be written as an input
+      // value; the column is NOT NULL, so it is always an array here.
+      answerButtons: (settings.answerButtons ?? []) as Prisma.InputJsonValue,
       name: buildDuplicateName(settings.name),
       isActive: false,
       reportShareSlug: generateReportShareSlug(),

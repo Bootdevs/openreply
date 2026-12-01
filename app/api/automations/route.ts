@@ -16,6 +16,10 @@ import {
 } from "@/lib/campaigns/links";
 import { buildReportUrl, generateReportShareSlug } from "@/lib/reports/share";
 import {
+  answerButtonsSchema,
+  MAX_ANSWER_BUTTONS,
+} from "@/lib/automation/answers";
+import {
   canManageWorkspace,
   getCurrentWorkspaceContext,
 } from "@/lib/workspace-access";
@@ -24,8 +28,31 @@ import {
 // immediately), so never cache it at the route or CDN layer.
 export const dynamic = "force-dynamic";
 
+// ManyChat-style flow fields, shared by create and update. Button template
+// text is capped at 640 characters by Instagram.
+const flowFields = {
+  linkAsText: z.boolean().optional(),
+  followUpSkipIfAnswered: z.boolean().optional(),
+  answerPromptEnabled: z.boolean().optional(),
+  answerPromptMessage: z.string().max(640).optional().nullable(),
+  answerButtons: answerButtonsSchema.optional(),
+  followPromptAltButtonLabel: z.string().max(20).optional().nullable(),
+  followPromptAltAnswerIndex: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_ANSWER_BUTTONS - 1)
+    .optional()
+    .nullable(),
+  followReminderEnabled: z.boolean().optional(),
+  followReminderMessage: z.string().max(640).optional().nullable(),
+  // Under 24h, so the reminder stays inside Instagram's messaging window.
+  followReminderDelayMinutes: z.number().int().min(1).max(1380).optional(),
+};
+
 const createAutomationSchema = z
   .object({
+    ...flowFields,
     name: z.string().min(1).max(100),
     goal: z.string().min(1).max(120).optional().nullable(),
     instagramAccountId: z.string().min(1).optional().nullable(),
@@ -90,6 +117,7 @@ const createAutomationSchema = z
   );
 
 const updateAutomationSchema = z.object({
+  ...flowFields,
   name: z.string().min(1).max(100).optional(),
   goal: z.string().min(1).max(120).optional().nullable(),
   instagramAccountId: z.string().min(1).optional(),
@@ -414,6 +442,20 @@ export async function POST(request: NextRequest) {
       publicReplyMessage: parsed.data.publicReplyEnabled
         ? publicReplyList[0] ?? parsed.data.publicReplyMessage ?? null
         : null,
+      linkAsText: parsed.data.linkAsText ?? false,
+      followUpSkipIfAnswered: parsed.data.followUpSkipIfAnswered ?? false,
+      answerPromptEnabled: parsed.data.answerPromptEnabled ?? false,
+      answerPromptMessage: parsed.data.answerPromptMessage || null,
+      answerButtons: parsed.data.answerButtons ?? [],
+      followPromptAltButtonLabel: parsed.data.followPromptAltButtonLabel || null,
+      followPromptAltAnswerIndex: parsed.data.followPromptAltButtonLabel
+        ? parsed.data.followPromptAltAnswerIndex ?? null
+        : null,
+      followReminderEnabled: parsed.data.followReminderEnabled ?? false,
+      followReminderMessage: parsed.data.followReminderMessage || null,
+      ...(parsed.data.followReminderDelayMinutes !== undefined
+        ? { followReminderDelayMinutes: parsed.data.followReminderDelayMinutes }
+        : {}),
       isActive: parsed.data.isActive,
       wholeWordMatch: parsed.data.wholeWordMatch,
       workspaceId,
@@ -523,6 +565,13 @@ export async function PATCH(request: NextRequest) {
   if (automationData.followUpEnabled === false) {
     automationData.followUpMessage = null;
     automationData.followUpDelayMinutes = 0;
+  }
+  // The second follow-prompt button means nothing without its label.
+  if (automationData.followPromptAltButtonLabel !== undefined) {
+    automationData.followPromptAltButtonLabel =
+      automationData.followPromptAltButtonLabel?.trim() || null;
+    if (!automationData.followPromptAltButtonLabel)
+      automationData.followPromptAltAnswerIndex = null;
   }
   // Any-post / next-reel campaigns carry no specific post.
   if (automationData.matchAnyPost === true || automationData.pendingNextReel === true) {

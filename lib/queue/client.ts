@@ -80,14 +80,29 @@ export interface ProcessMessageJob {
   senderId: string;
 }
 
+// Scheduled when the follow prompt goes out: the one-time "still want it?"
+// reminder, sent after followReminderDelayMinutes if they still have no link.
+export interface ProcessFollowReminderJob {
+  accountConnectionId?: string;
+  instagramAccountId: string;
+  userId: string;
+  automationId: string;
+  commenterName?: string | null;
+  // When the follow prompt was sent (ms since epoch). A link delivered after
+  // this means the reminder is no longer needed.
+  promptedAt: number;
+}
+
 export type DmQueueJob =
   | ProcessCommentJob
   | ProcessPostbackJob
   | ProcessFollowUpJob
-  | ProcessMessageJob;
+  | ProcessMessageJob
+  | ProcessFollowReminderJob;
 
 export const POSTBACK_JOB_NAME = "process-postback";
 export const FOLLOWUP_JOB_NAME = "process-followup";
+export const FOLLOW_REMINDER_JOB_NAME = "process-follow-reminder";
 export const MESSAGE_JOB_NAME = "process-message";
 
 let dmQueue: Queue<DmQueueJob> | null = null;

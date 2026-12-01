@@ -86,6 +86,7 @@ model Workspace {
   webhookEvents     WebhookEvent[]
   operationalEvents OperationalEvent[]
   serviceKeys       ServiceKey[]
+  contactTags       ContactTag[]
 
   @@index([ownerId])
 }
@@ -164,6 +165,7 @@ model InstagramAccount {
   dmLogs      DmLog[]
   linkClicks  LinkClick[]
   followerSnapshots FollowerSnapshot[]
+  contactTags       ContactTag[]
 
   @@index([workspaceId])
 }
@@ -210,6 +212,10 @@ model Automation {
   openingDmMessage     String?
   openingDmButtonLabel String?
   linkButtonLabel      String?
+  // Send the link as a plain URL in the message text instead of a link button
+  // (some people never notice buttons). {link} marks where it goes; without
+  // it the link is appended.
+  linkAsText           Boolean @default(false)
   requireFollow           Boolean @default(false)
   followPromptMessage     String?
   followPromptButtonLabel String?
@@ -218,6 +224,24 @@ model Automation {
   // Minutes to wait after the link is delivered before sending the follow-up.
   // 0 sends it right away.
   followUpDelayMinutes Int @default(0)
+  // Skip the follow-up for anyone who carries one of this campaign's answer
+  // tags, i.e. who already answered the question below.
+  followUpSkipIfAnswered Boolean @default(false)
+  // A question sent right after the link, with up to 3 answer buttons. Each
+  // answer is { label, reply, tag }: tapping it tags the person and sends the
+  // reply. See lib/automation/answers.ts.
+  answerPromptEnabled Boolean @default(false)
+  answerPromptMessage String?
+  answerButtons       Json    @default("[]")
+  // Optional second button on the follow prompt (e.g. "Build one for me").
+  // Tapping it runs the answer at this index instead of the follow check.
+  followPromptAltButtonLabel String?
+  followPromptAltAnswerIndex Int?
+  // Sent once, this many minutes after the follow prompt, to anyone who still
+  // has not got the link. Uses the same buttons as the follow prompt.
+  followReminderEnabled      Boolean @default(false)
+  followReminderMessage      String?
+  followReminderDelayMinutes Int     @default(120)
   publicReplyEnabled Boolean @default(false)
   publicReplyMessage String?
   publicReplyMessages String[] @default([])
@@ -238,6 +262,26 @@ model Automation {
   @@index([workspaceId])
   @@index([instagramAccountId])
   @@index([postId])
+}
+
+/// A label on one Instagram user of one connected account, like a ManyChat
+/// tag. Set by answer buttons and the follow reminder, and read by the
+/// follow-up and reminder conditions. Shared across campaigns on the account.
+model ContactTag {
+  id                 String   @id @default(cuid())
+  workspaceId        String
+  instagramAccountId String
+  // The Instagram user's IGSID (the commenter / sender id).
+  igUserId           String
+  tag                String
+  createdAt          DateTime @default(now())
+
+  workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([instagramAccountId, igUserId, tag])
+  @@index([workspaceId])
+  @@index([instagramAccountId, tag])
 }
 
 model DmLog {

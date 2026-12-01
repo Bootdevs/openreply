@@ -20,10 +20,13 @@ const {
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
+  mockSendPostbackButtons,
 } = vi.hoisted(() => ({
+  mockSendPostbackButtons: vi.fn(),
   mockPrisma: {
     zernioConnection: { findUnique: vi.fn() },
     postbackDelivery: { create: vi.fn(), delete: vi.fn() },
+    contactTag: { findFirst: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn() },
     automation: {
       findMany: vi.fn(),
       findFirst: vi.fn(),
@@ -75,6 +78,7 @@ vi.mock("@/lib/meta/client", () => ({
   sendDirectMessageWithButton: mockSendDirectMessageWithButton,
   sendDirectMessage: mockSendDirectMessage,
   sendDirectMessageWithLinkButton: mockSendDirectMessageWithLinkButton,
+  sendMessageWithPostbackButtons: mockSendPostbackButtons,
   sendCommentReply: vi.fn(),
   MetaApiError: class MetaApiError extends Error {
     code: number;
@@ -132,6 +136,7 @@ vi.mock("@/lib/queue/client", () => ({
   POSTBACK_JOB_NAME: "process-postback",
   FOLLOWUP_JOB_NAME: "process-followup",
   MESSAGE_JOB_NAME: "process-message",
+  FOLLOW_REMINDER_JOB_NAME: "process-follow-reminder",
 }));
 
 vi.mock("bullmq", () => {
@@ -237,6 +242,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.postbackDelivery.create.mockReset().mockResolvedValue({});
   mockPrisma.postbackDelivery.delete.mockReset().mockResolvedValue({});
+  mockPrisma.contactTag.findFirst.mockReset().mockResolvedValue(null);
+  mockPrisma.contactTag.upsert.mockReset().mockResolvedValue({});
+  mockPrisma.contactTag.deleteMany.mockReset().mockResolvedValue({ count: 0 });
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
   mockPrisma.automation.findFirst.mockResolvedValue(null);
@@ -2166,4 +2174,240 @@ it("retains the public reply claim if sending succeeded but its log write failed
   await process({ ...createMockJob(), id: "next-poll" });
   expect(sendCommentReply).toHaveBeenCalledTimes(1);
   expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+});
+
+describe("DM Worker — ManyChat-style flow", () => {
+  const answerButtons = [
+    { label: "Yes, something new", reply: "Love that. Book a call: https://cal.com/x", tag: "new-build" },
+    { label: "Yes, fix mine", reply: "Got you. Book a call: https://cal.com/x", tag: "refine" },
+    { label: "Not right now", reply: "No stress, hope it helps.", tag: "freebie-only" },
+  ];
+  const flow = {
+    ...mockAutomation,
+    requireFollow: true,
+    followPromptMessage: "Almost there. Follow and tap below",
+    followPromptButtonLabel: "Done, send it",
+    followPromptAltButtonLabel: "Build one for me",
+    followPromptAltAnswerIndex: 0,
+    followReminderEnabled: true,
+    followReminderMessage: "Still want the workflow?",
+    followReminderDelayMinutes: 120,
+    answerPromptEnabled: true,
+    answerPromptMessage: "Quick question, do you need a new website or app?",
+    answerButtons,
+    linkAsText: true,
+    dmMessage: "Here is the workflow: {link}",
+    followUpEnabled: true,
+    followUpMessage: "Hope that helped",
+    followUpDelayMinutes: 1200,
+    followUpSkipIfAnswered: true,
+    trackedLinks: [
+      { slug: "abc123", label: null, destinationUrl: "https://osebuilds.gumroad.com/l/x" },
+    ],
+  };
+
+  it("sends the link as text, then the answer question, once the follow is confirmed", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+    mockGetUserFollowStatus.mockResolvedValue(true);
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789:open",
+        mid: "mid_1",
+      })
+    );
+
+    // The link is in the text, not a button.
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      "commenter_999",
+      expect.stringMatching(/^Here is the workflow: https?:\/\/\S+\/r\/abc123\?r=/)
+    );
+    // Then the question with one postback button per answer.
+    expect(mockSendPostbackButtons).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      { id: "commenter_999" },
+      "Quick question, do you need a new website or app?",
+      [
+        { title: "Yes, something new", payload: "answer:auto_789:0" },
+        { title: "Yes, fix mine", payload: "answer:auto_789:1" },
+        { title: "Not right now", payload: "answer:auto_789:2" },
+      ]
+    );
+    // Having the link clears the reminder tag.
+    expect(mockPrisma.contactTag.deleteMany).toHaveBeenCalledWith({
+      where: { instagramAccountId: "ig_account_row_1", igUserId: "commenter_999", tag: "follow-reminded" },
+    });
+  });
+
+  it("shows the second button on the follow prompt and schedules the reminder", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+    mockGetUserFollowStatus.mockResolvedValue(false);
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789:open",
+      })
+    );
+
+    expect(mockSendPostbackButtons).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      { id: "commenter_999" },
+      "Almost there. Follow and tap below",
+      [
+        { title: "Done, send it", payload: "followcheck:auto_789" },
+        { title: "Build one for me", payload: "answer:auto_789:0" },
+      ]
+    );
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-follow-reminder",
+      expect.objectContaining({ automationId: "auto_789", userId: "commenter_999" }),
+      expect.objectContaining({ delay: 120 * 60_000 })
+    );
+  });
+
+  it("tags the person and sends the answer's reply on an answer tap, without a follow check", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "answer:auto_789:1",
+        mid: "mid_2",
+      })
+    );
+
+    expect(mockGetUserFollowStatus).not.toHaveBeenCalled();
+    expect(mockPrisma.contactTag.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ igUserId: "commenter_999", tag: "refine" }),
+      })
+    );
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      "commenter_999",
+      "Got you. Book a call: https://cal.com/x"
+    );
+    expect(mockPrisma.dmLog.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ commentText: "(answer: Yes, fix mine)", status: "SENT" }),
+      })
+    );
+  });
+
+  it("ignores an answer tap for a button that no longer exists", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...flow, answerButtons: answerButtons.slice(0, 1) });
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "answer:auto_789:2",
+      })
+    );
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockPrisma.contactTag.upsert).not.toHaveBeenCalled();
+  });
+
+  it("skips the follow-up for someone who answered", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+    mockPrisma.contactTag.findFirst.mockResolvedValue({ id: "tag_1" });
+
+    await getProcessor()({
+      name: "process-followup",
+      data: { instagramAccountId: "ig_456", userId: "commenter_999", automationId: "auto_789" },
+      id: "followup_1",
+      attemptsMade: 0,
+    });
+
+    expect(mockPrisma.contactTag.findFirst).toHaveBeenCalledWith({
+      where: {
+        instagramAccountId: "ig_account_row_1",
+        igUserId: "commenter_999",
+        tag: { in: ["new-build", "refine", "freebie-only"] },
+      },
+      select: { id: true },
+    });
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+  });
+
+  it("still sends the follow-up to someone who never answered", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+    mockPrisma.contactTag.findFirst.mockResolvedValue(null);
+
+    await getProcessor()({
+      name: "process-followup",
+      data: { instagramAccountId: "ig_456", userId: "commenter_999", automationId: "auto_789" },
+      id: "followup_2",
+      attemptsMade: 0,
+    });
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(META_AUTH, "ig_456", "commenter_999", "Hope that helped");
+  });
+
+  const reminderJob = {
+    name: "process-follow-reminder",
+    data: {
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      automationId: "auto_789",
+      promptedAt: Date.parse("2026-12-01T10:00:00Z"),
+    },
+    id: "reminder_1",
+    attemptsMade: 0,
+  };
+
+  it("sends the reminder once, tagged, with the follow prompt's buttons", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+    mockGetUserFollowStatus.mockResolvedValue(false);
+
+    await getProcessor()(reminderJob);
+
+    expect(mockPrisma.contactTag.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ igUserId: "commenter_999", tag: "follow-reminded" }),
+      })
+    );
+    expect(mockSendPostbackButtons).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      { id: "commenter_999" },
+      "Still want the workflow?",
+      [
+        { title: "Done, send it", payload: "followcheck:auto_789" },
+        { title: "Build one for me", payload: "answer:auto_789:0" },
+      ]
+    );
+  });
+
+  it("does not remind someone already reminded, following, or who got the link", async () => {
+    const processor = getProcessor();
+    mockPrisma.automation.findFirst.mockResolvedValue(flow);
+
+    mockPrisma.contactTag.findFirst.mockResolvedValueOnce({ id: "tag_1" });
+    await processor(reminderJob);
+
+    mockGetUserFollowStatus.mockResolvedValueOnce(true);
+    await processor(reminderJob);
+
+    mockPrisma.dmLog.findUnique.mockResolvedValueOnce({
+      status: "SENT",
+      dmSentAt: new Date("2026-12-01T10:05:00Z"),
+    });
+    await processor(reminderJob);
+
+    expect(mockSendPostbackButtons).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+  });
 });

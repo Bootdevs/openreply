@@ -163,6 +163,50 @@ export async function sendDirectMessageWithButton({
   });
 }
 
+/**
+ * A message with up to 3 postback buttons, as a direct message to `userId` or,
+ * with `commentId`, as the comment's private reply.
+ */
+export async function sendMessageWithPostbackButtons({
+  context,
+  instagramAccountId,
+  userId,
+  commentId,
+  postId,
+  text,
+  buttons,
+}: {
+  context: InstagramContext;
+  instagramAccountId: string;
+  userId?: string;
+  commentId?: string;
+  postId?: string;
+  text: string;
+  buttons: meta.PostbackButton[];
+}) {
+  if (!userId && !commentId)
+    throw new Error("sendMessageWithPostbackButtons needs userId or commentId");
+  const trimmed = buttons.slice(0, 3);
+  if (context.provider === "META")
+    return meta.sendMessageWithPostbackButtons(
+      context,
+      instagramAccountId,
+      commentId ? { comment_id: commentId } : { id: userId! },
+      text,
+      trimmed
+    );
+  return sendZernioMessage({
+    context,
+    ...(commentId ? { commentId, postId } : { recipientId: userId }),
+    text,
+    buttons: trimmed.map(({ title, payload }) => ({
+      type: "postback",
+      title: title.slice(0, 20),
+      payload,
+    })),
+  });
+}
+
 export async function sendPrivateReplyWithLinkButton({
   context,
   instagramAccountId,

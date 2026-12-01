@@ -27,6 +27,11 @@ import {
 
 type TriggerScope = "specific" | "any" | "next";
 type MatchMode = "specific" | "any";
+type AnswerDraft = { label: string; reply: string; tag: string };
+
+const MAX_ANSWERS = 3;
+const inputClass =
+  "w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none";
 
 interface LoadedCampaign {
   id: string;
@@ -53,6 +58,16 @@ interface LoadedCampaign {
   publicReplyEnabled: boolean;
   publicReplyMessage: string | null;
   publicReplyMessages: string[];
+  linkAsText?: boolean;
+  followUpSkipIfAnswered?: boolean;
+  answerPromptEnabled?: boolean;
+  answerPromptMessage?: string | null;
+  answerButtons?: AnswerDraft[] | null;
+  followPromptAltButtonLabel?: string | null;
+  followPromptAltAnswerIndex?: number | null;
+  followReminderEnabled?: boolean;
+  followReminderMessage?: string | null;
+  followReminderDelayMinutes?: number | null;
   isActive: boolean;
   instagramAccountId: string;
   trackedLinks?: { destinationUrl: string; label?: string | null }[];
@@ -184,6 +199,18 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   const [followUpEnabled, setFollowUpEnabled] = useState(false);
   const [followUpMessage, setFollowUpMessage] = useState("");
   const [followUpDelayMinutes, setFollowUpDelayMinutes] = useState(0);
+  const [followUpSkipIfAnswered, setFollowUpSkipIfAnswered] = useState(false);
+  const [linkAsText, setLinkAsText] = useState(false);
+  const [answerPromptEnabled, setAnswerPromptEnabled] = useState(false);
+  const [answerPromptMessage, setAnswerPromptMessage] = useState("");
+  const [answers, setAnswers] = useState<AnswerDraft[]>([
+    { label: "", reply: "", tag: "" },
+  ]);
+  const [followPromptAltButtonLabel, setFollowPromptAltButtonLabel] = useState("");
+  const [followPromptAltAnswerIndex, setFollowPromptAltAnswerIndex] = useState(0);
+  const [followReminderEnabled, setFollowReminderEnabled] = useState(false);
+  const [followReminderMessage, setFollowReminderMessage] = useState("");
+  const [followReminderDelayMinutes, setFollowReminderDelayMinutes] = useState(120);
 
   const [previewTab, setPreviewTab] = useState<PreviewTab>("dm");
 
@@ -293,6 +320,24 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setFollowUpEnabled(c.followUpEnabled ?? false);
         setFollowUpMessage(c.followUpMessage ?? "");
         setFollowUpDelayMinutes(c.followUpDelayMinutes ?? 0);
+        setFollowUpSkipIfAnswered(c.followUpSkipIfAnswered ?? false);
+        setLinkAsText(c.linkAsText ?? false);
+        setAnswerPromptEnabled(c.answerPromptEnabled ?? false);
+        setAnswerPromptMessage(c.answerPromptMessage ?? "");
+        setAnswers(
+          c.answerButtons?.length
+            ? c.answerButtons.map((a) => ({
+                label: a.label ?? "",
+                reply: a.reply ?? "",
+                tag: a.tag ?? "",
+              }))
+            : [{ label: "", reply: "", tag: "" }]
+        );
+        setFollowPromptAltButtonLabel(c.followPromptAltButtonLabel ?? "");
+        setFollowPromptAltAnswerIndex(c.followPromptAltAnswerIndex ?? 0);
+        setFollowReminderEnabled(c.followReminderEnabled ?? false);
+        setFollowReminderMessage(c.followReminderMessage ?? "");
+        setFollowReminderDelayMinutes(c.followReminderDelayMinutes ?? 120);
       })
       .catch(() => setNotFound(true))
       .finally(() => setLoading(false));
@@ -399,6 +444,23 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
     if (!dmMessage.trim()) return setError(t("Add the DM with the link."));
     if (openingDmEnabled && (!openingDmMessage.trim() || !openingDmButtonLabel.trim()))
       return setError(t("Your opening DM needs a message and a button label."));
+    const answerButtons = answers
+      .map((a) => ({ label: a.label.trim(), reply: a.reply.trim(), tag: a.tag.trim() }))
+      .filter((a) => a.label || a.reply);
+    if (answerPromptEnabled) {
+      if (!answerPromptMessage.trim())
+        return setError(t("Add the question to ask after the link."));
+      if (answerButtons.length === 0 || answerButtons.some((a) => !a.label || !a.reply))
+        return setError(t("Every answer button needs a label and a reply."));
+    }
+    if (
+      requireFollow &&
+      followPromptAltButtonLabel.trim() &&
+      !answerButtons[followPromptAltAnswerIndex]
+    )
+      return setError(t("The follow prompt's second button must point at one of your answers."));
+    if (requireFollow && followReminderEnabled && !followReminderMessage.trim())
+      return setError(t("Add the reminder message."));
 
     setSaving(true);
 
@@ -433,6 +495,22 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
       followUpEnabled,
       followUpMessage: followUpEnabled ? followUpMessage.trim() : "",
       followUpDelayMinutes: followUpEnabled ? followUpDelayMinutes : 0,
+      followUpSkipIfAnswered: followUpEnabled && followUpSkipIfAnswered,
+      linkAsText,
+      answerPromptEnabled,
+      answerPromptMessage: answerPromptMessage.trim() || null,
+      answerButtons,
+      followPromptAltButtonLabel:
+        requireFollow && followPromptAltButtonLabel.trim()
+          ? followPromptAltButtonLabel.trim()
+          : null,
+      followPromptAltAnswerIndex:
+        requireFollow && followPromptAltButtonLabel.trim()
+          ? followPromptAltAnswerIndex
+          : null,
+      followReminderEnabled: requireFollow && followReminderEnabled,
+      followReminderMessage: followReminderMessage.trim() || null,
+      followReminderDelayMinutes,
       isActive: activeValue,
     };
 
@@ -873,6 +951,78 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
                 <p className="text-xs text-muted">
                   {t("We send the link only after they tap the button and Instagram confirms the follow. If it can't be verified, we send it anyway.")}
                 </p>
+                <div className="space-y-2 border-t border-border pt-2">
+                  <span className="text-xs text-muted">
+                    {t("Second button (optional), e.g. Build one for me")}
+                  </span>
+                  <input
+                    value={followPromptAltButtonLabel}
+                    onChange={(e) => setFollowPromptAltButtonLabel(e.target.value)}
+                    placeholder={t("Build one for me")}
+                    maxLength={20}
+                    className={inputClass}
+                  />
+                  {followPromptAltButtonLabel.trim() && (
+                    <label className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                      {t("Tapping it runs answer")}
+                      <select
+                        value={followPromptAltAnswerIndex}
+                        onChange={(e) => setFollowPromptAltAnswerIndex(Number(e.target.value))}
+                        className="rounded-lg border border-border bg-surface px-2 py-1 text-sm text-foreground"
+                      >
+                        {answers.map((a, i) => (
+                          <option key={i} value={i}>
+                            {a.label.trim() || t("Answer {n}", { n: i + 1 })}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+                <div className="space-y-2 border-t border-border pt-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm text-foreground">
+                      {t("remind them if they don't follow")}
+                    </span>
+                    <Toggle
+                      on={followReminderEnabled}
+                      onToggle={() => setFollowReminderEnabled(!followReminderEnabled)}
+                    />
+                  </div>
+                  {followReminderEnabled && (
+                    <>
+                      <textarea
+                        value={followReminderMessage}
+                        onChange={(e) => setFollowReminderMessage(e.target.value)}
+                        placeholder={t("Still want the workflow? Follow and tap below, I'll send it straight over 👇")}
+                        rows={3}
+                        maxLength={640}
+                        className={`${inputClass} resize-none`}
+                      />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs text-muted">{t("Send it")}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={1380}
+                          value={followReminderDelayMinutes}
+                          onChange={(e) =>
+                            setFollowReminderDelayMinutes(
+                              Math.max(1, Math.min(1380, Math.floor(Number(e.target.value) || 1)))
+                            )
+                          }
+                          className="w-20 rounded-lg border border-border bg-surface px-2 py-1 text-sm text-foreground focus:border-accent/40 focus:outline-none"
+                        />
+                        <span className="text-xs text-muted">
+                          {t("minutes after the follow prompt")}
+                        </span>
+                      </div>
+                      <p className="text-xs text-muted">
+                        {t("Sent once, only if they still haven't got the link. It has the same buttons as the follow prompt.")}
+                      </p>
+                    </>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -943,6 +1093,112 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
             <p className="text-xs text-muted">
               {"{link}"} {t("inserts the tracked link;")} {"{username}"} {t("personalizes.")}
             </p>
+            <div className="flex items-center justify-between gap-3 border-t border-border pt-2">
+              <span className="text-sm text-foreground">
+                {t("send the link as text, not a button")}
+              </span>
+              <Toggle on={linkAsText} onToggle={() => setLinkAsText(!linkAsText)} />
+            </div>
+            {linkAsText && (
+              <p className="text-xs text-muted">
+                {t("The link appears inside the message text, or at the end if there is no link token. Clicks are still tracked.")}
+              </p>
+            )}
+          </div>
+          <div className="mt-3 rounded-lg border border-border p-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-foreground">
+                {t("a question with answer buttons")}
+              </span>
+              <Toggle
+                on={answerPromptEnabled}
+                onToggle={() => setAnswerPromptEnabled(!answerPromptEnabled)}
+              />
+            </div>
+            {answerPromptEnabled && (
+              <div className="mt-3 space-y-3">
+                <textarea
+                  value={answerPromptMessage}
+                  onChange={(e) => setAnswerPromptMessage(e.target.value)}
+                  placeholder={t("Quick question, do you need a new website or app, or help fixing one you already have?")}
+                  rows={3}
+                  maxLength={640}
+                  className={`${inputClass} resize-none`}
+                />
+                {answers.map((answer, i) => (
+                  <div key={i} className="space-y-2 rounded-lg border border-border p-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-muted">
+                        {t("Answer {n}", { n: i + 1 })}
+                      </span>
+                      {answers.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnswers((prev) => prev.filter((_, idx) => idx !== i));
+                            setFollowPromptAltAnswerIndex((cur) =>
+                              cur === i ? 0 : cur > i ? cur - 1 : cur
+                            );
+                          }}
+                          className="px-1 text-muted hover:text-error"
+                          aria-label={t("Remove answer")}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      value={answer.label}
+                      onChange={(e) =>
+                        setAnswers((prev) =>
+                          prev.map((a, idx) => (idx === i ? { ...a, label: e.target.value } : a))
+                        )
+                      }
+                      placeholder={t("Button, e.g. Yes, fix mine")}
+                      maxLength={20}
+                      className={inputClass}
+                    />
+                    <textarea
+                      value={answer.reply}
+                      onChange={(e) =>
+                        setAnswers((prev) =>
+                          prev.map((a, idx) => (idx === i ? { ...a, reply: e.target.value } : a))
+                        )
+                      }
+                      placeholder={t("Reply when they tap it")}
+                      rows={2}
+                      maxLength={1000}
+                      className={`${inputClass} resize-none`}
+                    />
+                    <input
+                      value={answer.tag}
+                      onChange={(e) =>
+                        setAnswers((prev) =>
+                          prev.map((a, idx) => (idx === i ? { ...a, tag: e.target.value } : a))
+                        )
+                      }
+                      placeholder={t("Tag (optional), e.g. refine")}
+                      maxLength={50}
+                      className={inputClass}
+                    />
+                  </div>
+                ))}
+                {answers.length < MAX_ANSWERS && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAnswers((prev) => [...prev, { label: "", reply: "", tag: "" }])
+                    }
+                    className="text-xs font-medium text-accent hover:underline"
+                  >
+                    {t("+ Add another answer")}
+                  </button>
+                )}
+                <p className="text-xs text-muted">
+                  {t("Sent right after the link. Tapping an answer tags them and sends its reply. Up to 3 buttons.")}
+                </p>
+              </div>
+            )}
           </div>
           <div className="mt-3 rounded-lg border border-border p-3">
             <div className="flex items-center justify-between">
@@ -988,6 +1244,15 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
                     : t("Sent right after they tap through.")}
                   {" {username}"} {t("personalizes it. Max 24 hours, to stay inside Instagram's messaging window.")}
                 </p>
+                <div className="flex items-center justify-between gap-3 border-t border-border pt-2">
+                  <span className="text-sm text-foreground">
+                    {t("skip people who answered the question")}
+                  </span>
+                  <Toggle
+                    on={followUpSkipIfAnswered}
+                    onToggle={() => setFollowUpSkipIfAnswered(!followUpSkipIfAnswered)}
+                  />
+                </div>
               </div>
             )}
           </div>

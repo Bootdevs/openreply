@@ -302,6 +302,52 @@ export async function sendDirectMessageWithButton(
   return handleResponse(response);
 }
 
+export type PostbackButton = { title: string; payload: string };
+
+/**
+ * Send a button template with up to 3 postback buttons, either as a direct
+ * message (recipient = IGSID) or as the private reply to a comment. Used for
+ * answer buttons and for a follow prompt with a second button.
+ */
+export async function sendMessageWithPostbackButtons(
+  auth: MetaAuth,
+  instagramAccountId: string,
+  recipient: { id: string } | { comment_id: string },
+  text: string,
+  buttons: PostbackButton[]
+): Promise<{ recipient_id: string; message_id: string }> {
+  const accessToken = tokenOf(auth);
+  const response = await fetch(
+    `${instagramGraphBase(auth)}/${instagramAccountId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        recipient,
+        message: {
+          attachment: {
+            type: "template",
+            payload: {
+              template_type: "button",
+              text: text.slice(0, 640),
+              buttons: buttons.slice(0, 3).map(({ title, payload }) => ({
+                type: "postback",
+                title: title.slice(0, 20),
+                payload,
+              })),
+            },
+          },
+        },
+      }),
+    }
+  );
+
+  return handleResponse(response);
+}
+
 /**
  * Check whether a user (by their IGSID) follows the business account, via the
  * Instagram Messaging profile API. Available for users in an active

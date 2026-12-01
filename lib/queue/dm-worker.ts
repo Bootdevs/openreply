@@ -13,12 +13,22 @@ import {
   MESSAGE_JOB_NAME,
   POSTBACK_JOB_NAME,
   FOLLOWUP_JOB_NAME,
+  FOLLOW_REMINDER_JOB_NAME,
   type DmQueueJob,
   type ProcessCommentJob,
   type ProcessMessageJob,
   type ProcessPostbackJob,
   type ProcessFollowUpJob,
+  type ProcessFollowReminderJob,
 } from "./client";
+import {
+  FOLLOW_REMINDED_TAG,
+  answerTags,
+  buildAnswerPayload,
+  followPromptAltAnswer,
+  parseAnswerButtons,
+  parseAnswerPayload,
+} from "@/lib/automation/answers";
 import { prisma } from "@/lib/db/client";
 import {
   MetaApiError,
@@ -30,6 +40,7 @@ import {
   sendDirectMessage,
   sendDirectMessageWithButton,
   sendDirectMessageWithLinkButton,
+  sendMessageWithPostbackButtons,
   sendPrivateReply,
   sendPrivateReplyWithButton,
   sendPrivateReplyWithLinkButton,
@@ -210,9 +221,40 @@ function buildInlineLinkFallback(
   return extraUrls.length > 0 ? `${base}\n${extraUrls.join("\n")}` : base;
 }
 
+/**
+ * The reveal as plain text with the tracked link in it, for campaigns that
+ * send the link as text instead of a button (`linkAsText`). `{link}` marks
+ * where the primary link goes; without it the link is appended on its own
+ * line. Extra links follow on their own lines, labelled when they have one.
+ */
+function renderLinkAsText(
+  message: string,
+  commenterName: string | null | undefined,
+  trackedLinks: WorkerTrackedLink[],
+  recipientToken: string
+): string {
+  const primary = trackedLinks[0];
+  let text = renderMessageWithTracking({
+    message,
+    commenterName,
+    trackedLinks,
+    recipientToken,
+  });
+  if (primary && !/\{link\}/i.test(message)) {
+    const url = buildTrackedUrl(primary.slug, undefined, recipientToken);
+    if (!text.includes(url)) text = `${text}\n${url}`.trim();
+  }
+  for (const link of trackedLinks.slice(1)) {
+    const url = buildTrackedUrl(link.slug, undefined, recipientToken);
+    text += `\n${link.label ? `${link.label}: ` : ""}${url}`;
+  }
+  return text;
+}
+
 type RevealAutomation = {
   dmMessage: string;
   linkButtonLabel: string | null;
+  linkAsText: boolean;
   trackedLinks: WorkerTrackedLink[];
   instagramAccount: { instagramId: string };
 };
@@ -235,6 +277,21 @@ async function sendRevealDirectMessage({
   commenterName: string | null;
   context: string;
 }): Promise<void> {
+  if (automation.linkAsText && automation.trackedLinks.length > 0) {
+    await sendDirectMessage({
+      context: accessToken,
+      instagramAccountId: automation.instagramAccount.instagramId,
+      userId,
+      message: renderLinkAsText(
+        automation.dmMessage,
+        commenterName,
+        automation.trackedLinks,
+        hashRecipientId(userId)
+      ),
+    });
+    return;
+  }
+
   if (automation.trackedLinks.length === 0) {
     await sendDirectMessage({
       context: accessToken,
@@ -298,6 +355,418 @@ async function sendRevealDirectMessage({
   }
 }
 
+
+// ─── ManyChat-style flow: answer buttons, follow reminder, tags ──────────────
+
+const DEFAULT_FOLLOW_PROMPT =
+  "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over";
+
+type FlowAutomation = {
+  id: string;
+  workspaceId: string;
+  instagramAccountId: string;
+  followPromptMessage: string | null;
+  followPromptButtonLabel: string | null;
+  followPromptAltButtonLabel: string | null;
+  followPromptAltAnswerIndex: number | null;
+  answerButtons: unknown;
+  answerPromptEnabled: boolean;
+  answerPromptMessage: string | null;
+  followReminderEnabled: boolean;
+  followReminderMessage: string | null;
+  followReminderDelayMinutes: number;
+  requireFollow: boolean;
+  instagramAccount: { instagramId: string };
+};
+
+/** "Done, send it" plus, when configured, the second button (e.g. "Build one for me"). */
+function followPromptButtons(automation: FlowAutomation, defaultLabel: string) {
+  const buttons = [
+    {
+      title: automation.followPromptButtonLabel || defaultLabel,
+      payload: `followcheck:${automation.id}`,
+    },
+  ];
+  const alt = followPromptAltAnswer(automation);
+  if (alt) {
+    buttons.push({
+      title: alt.label,
+      payload: buildAnswerPayload(automation.id, alt.index),
+    });
+  }
+  return buttons;
+}
+
+/**
+ * Send a follow-prompt style message (the prompt itself or the reminder) as a
+ * DM. With no second button it is the original single-button message.
+ */
+async function sendFollowPromptDM({
+  context,
+  automation,
+  userId,
+  text,
+  defaultLabel,
+}: {
+  context: InstagramContext;
+  automation: FlowAutomation;
+  userId: string;
+  text: string;
+  defaultLabel: string;
+}) {
+  const buttons = followPromptButtons(automation, defaultLabel);
+  if (buttons.length === 1) {
+    return sendDirectMessageWithButton({
+      context,
+      instagramAccountId: automation.instagramAccount.instagramId,
+      userId,
+      text,
+      buttonTitle: buttons[0].title,
+      payload: buttons[0].payload,
+    });
+  }
+  return sendMessageWithPostbackButtons({
+    context,
+    instagramAccountId: automation.instagramAccount.instagramId,
+    userId,
+    text,
+    buttons,
+  });
+}
+
+async function hasContactTag(
+  connectionId: string,
+  igUserId: string,
+  tags: string[]
+): Promise<boolean> {
+  if (tags.length === 0) return false;
+  const found = await prisma.contactTag.findFirst({
+    where: { instagramAccountId: connectionId, igUserId, tag: { in: tags } },
+    select: { id: true },
+  });
+  return Boolean(found);
+}
+
+async function addContactTag(
+  automation: { workspaceId: string; instagramAccountId: string },
+  igUserId: string,
+  tag: string
+) {
+  await prisma.contactTag.upsert({
+    where: {
+      instagramAccountId_igUserId_tag: {
+        instagramAccountId: automation.instagramAccountId,
+        igUserId,
+        tag,
+      },
+    },
+    create: {
+      workspaceId: automation.workspaceId,
+      instagramAccountId: automation.instagramAccountId,
+      igUserId,
+      tag,
+    },
+    update: {},
+  });
+}
+
+/**
+ * Queue the one-time reminder for someone who was just shown the follow
+ * prompt. The job id is bucketed by the delay, so a burst of prompts collapses
+ * into one reminder; the follow-reminded tag stops a second one.
+ */
+async function scheduleFollowReminder(
+  automation: FlowAutomation,
+  userId: string,
+  commenterName: string | null
+) {
+  if (
+    !automation.requireFollow ||
+    !automation.followReminderEnabled ||
+    !automation.followReminderMessage?.trim()
+  )
+    return;
+  const delay = Math.max(1, automation.followReminderDelayMinutes) * 60_000;
+  await getDMQueue()
+    .add(
+      FOLLOW_REMINDER_JOB_NAME,
+      {
+        instagramAccountId: automation.instagramAccount.instagramId,
+        accountConnectionId: automation.instagramAccountId,
+        userId,
+        automationId: automation.id,
+        commenterName,
+        promptedAt: Date.now(),
+      },
+      {
+        delay,
+        jobId: `followreminder_${automation.id}_${userId}_${Math.floor(Date.now() / delay)}`,
+      }
+    )
+    .catch((error) =>
+      console.log("[DM Worker] Failed to schedule follow reminder:", formatError(error))
+    );
+}
+
+/**
+ * Everything that happens right after the link is delivered: clear the
+ * follow-reminded tag (they have the link now) and ask the answer-button
+ * question. Best-effort: a failure here never un-delivers the link.
+ */
+async function afterRevealDelivered({
+  context,
+  automation,
+  userId,
+  commenterName,
+  operationId,
+}: {
+  context: InstagramContext;
+  automation: FlowAutomation;
+  userId: string;
+  commenterName: string | null;
+  operationId: string;
+}) {
+  await prisma.contactTag
+    .deleteMany({
+      where: {
+        instagramAccountId: automation.instagramAccountId,
+        igUserId: userId,
+        tag: FOLLOW_REMINDED_TAG,
+      },
+    })
+    .catch(() => {});
+
+  const buttons = parseAnswerButtons(automation.answerButtons);
+  const question = automation.answerPromptMessage?.trim();
+  if (!automation.answerPromptEnabled || !question || buttons.length === 0) return;
+
+  try {
+    await sendPostbackOnce({
+      operationId: `${operationId}:answers`,
+      send: () =>
+        sendMessageWithPostbackButtons({
+          context,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId,
+          text: renderMessageWithoutLink({ message: question, commenterName }),
+          buttons: buttons.map((button, index) => ({
+            title: button.label,
+            payload: buildAnswerPayload(automation.id, index),
+          })),
+        }),
+    });
+  } catch (error) {
+    console.log("[DM Worker] Failed to send answer buttons:", formatError(error));
+  }
+}
+
+/**
+ * Someone tapped an answer button (or the follow prompt's second button): tag
+ * them and send that answer's reply. Needs no follow, like ManyChat.
+ */
+async function processAnswer(
+  job: Job<ProcessPostbackJob>,
+  answer: { automationId: string; index: number }
+): Promise<void> {
+  const { instagramAccountId, userId } = job.data;
+  const automation = await prisma.automation.findFirst({
+    where: { id: answer.automationId, isActive: true, ...connectionScope(job.data) },
+    include: { instagramAccount: true },
+  });
+  if (
+    !automation ||
+    automation.instagramAccount.instagramId !== instagramAccountId ||
+    !hasInstagramCredentials(automation.instagramAccount)
+  )
+    return;
+
+  const button = parseAnswerButtons(automation.answerButtons)[answer.index];
+  if (!button) return;
+
+  let context: InstagramContext;
+  try {
+    context = await createInstagramContext(
+      automation.instagramAccount,
+      `${job.id}:${automation.id}`
+    );
+  } catch {
+    return;
+  }
+
+  const commenterName = await resolveRecipientName({
+    context,
+    workspaceId: automation.workspaceId,
+    recipientId: userId,
+  });
+
+  if (button.tag) {
+    await addContactTag(automation, userId, button.tag).catch((error) =>
+      console.log("[DM Worker] Failed to tag contact:", formatError(error))
+    );
+  }
+
+  const operationId = createHash("sha256")
+    .update(
+      JSON.stringify([
+        automation.instagramAccountId,
+        automation.id,
+        userId,
+        job.data.mid ?? job.id ?? job.data.payload,
+      ])
+    )
+    .digest("hex");
+  const logKey = {
+    automationId_commentId: {
+      automationId: automation.id,
+      commentId: `answer:${answer.index}:${userId}`,
+    },
+  };
+  const logBase = {
+    workspaceId: automation.workspaceId,
+    automationId: automation.id,
+    instagramAccountId: automation.instagramAccountId,
+    commenterId: userId,
+    commenterName,
+    commentText: `(answer: ${button.label})`,
+    commentId: `answer:${answer.index}:${userId}`,
+  };
+
+  try {
+    const delivered = await sendPostbackOnce({
+      operationId,
+      send: () =>
+        sendDirectMessage({
+          context,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId,
+          message: renderMessageWithoutLink({ message: button.reply, commenterName }),
+        }),
+    });
+    if (!delivered) return;
+    await prisma.dmLog.upsert({
+      where: logKey,
+      create: { ...logBase, status: "SENT", dmSentAt: new Date() },
+      update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+    });
+  } catch (originalError) {
+    const error = classifySendError(originalError);
+    await prisma.dmLog
+      .upsert({
+        where: logKey,
+        create: {
+          ...logBase,
+          status: "FAILED",
+          errorMessage: formatError(error),
+          dmDeliveryUnconfirmed: isDeliveryUnconfirmed(error),
+        },
+        update: {
+          status: "FAILED",
+          errorMessage: formatError(error),
+          dmDeliveryUnconfirmed: isDeliveryUnconfirmed(error),
+        },
+      })
+      .catch(() => {});
+    if (isConfirmedSendRejection(error)) return;
+    throw error;
+  }
+}
+
+/**
+ * The one-time "still want it?" reminder. Sent only when the person has not
+ * been reminded before (follow-reminded tag), has not received the link since
+ * the prompt, and is not a confirmed follower.
+ */
+async function processFollowReminder(
+  job: Job<ProcessFollowReminderJob>
+): Promise<void> {
+  const { instagramAccountId, userId, automationId, commenterName, promptedAt } =
+    job.data;
+  const automation = await prisma.automation.findFirst({
+    where: { id: automationId, isActive: true, ...connectionScope(job.data) },
+    include: { instagramAccount: true },
+  });
+  if (
+    !automation ||
+    !automation.requireFollow ||
+    !automation.followReminderEnabled ||
+    !automation.followReminderMessage?.trim() ||
+    automation.instagramAccount.instagramId !== instagramAccountId ||
+    !hasInstagramCredentials(automation.instagramAccount)
+  )
+    return;
+
+  if (await hasContactTag(automation.instagramAccountId, userId, [FOLLOW_REMINDED_TAG]))
+    return;
+
+  const reveal = await prisma.dmLog.findUnique({
+    where: {
+      automationId_commentId: { automationId: automation.id, commentId: `reveal:${userId}` },
+    },
+    select: { status: true, dmSentAt: true },
+  });
+  if (
+    reveal?.status === "SENT" &&
+    reveal.dmSentAt &&
+    reveal.dmSentAt.getTime() >= promptedAt
+  )
+    return;
+
+  let context: InstagramContext;
+  try {
+    context = await createInstagramContext(
+      automation.instagramAccount,
+      `${job.id}:${automation.id}`
+    );
+  } catch {
+    return;
+  }
+
+  const follows = await getUserFollowStatus({ context, recipientId: userId });
+  if (follows === true) return;
+
+  // Tag first: a crash after the send must not let a retry remind twice.
+  await addContactTag(automation, userId, FOLLOW_REMINDED_TAG);
+
+  const logKey = {
+    automationId_commentId: { automationId: automation.id, commentId: `reminder:${userId}` },
+  };
+  const logBase = {
+    workspaceId: automation.workspaceId,
+    automationId: automation.id,
+    instagramAccountId: automation.instagramAccountId,
+    commenterId: userId,
+    commenterName: commenterName ?? null,
+    commentText: "(follow reminder)",
+    commentId: `reminder:${userId}`,
+  };
+  try {
+    await sendFollowPromptDM({
+      context,
+      automation,
+      userId,
+      text: renderMessageWithoutLink({
+        message: automation.followReminderMessage,
+        commenterName: commenterName ?? null,
+      }),
+      defaultLabel: "i'm following",
+    });
+    await prisma.dmLog.upsert({
+      where: logKey,
+      create: { ...logBase, status: "SENT", dmSentAt: new Date() },
+      update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+    });
+  } catch (error) {
+    // Best-effort, like the follow-up: logged, not retried.
+    console.log("[DM Worker] Failed to send follow reminder:", formatError(error));
+    await prisma.dmLog
+      .upsert({
+        where: logKey,
+        create: { ...logBase, status: "FAILED", errorMessage: formatError(error) },
+        update: { status: "FAILED", errorMessage: formatError(error) },
+      })
+      .catch(() => {});
+  }
+}
 
 function connectionScope(data: DmQueueJob) {
   return data.accountConnectionId ? { instagramAccountId: data.accountConnectionId } : {};
@@ -760,18 +1229,41 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         });
       } else if (sendFollowPrompt) {
         const promptText = renderMessageWithoutLink({
-          message:
-            automation.followPromptMessage ||
-            "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
+          message: automation.followPromptMessage || DEFAULT_FOLLOW_PROMPT,
           commenterName,
         });
-        await sendPrivateReplyWithButton({
+        const promptButtons = followPromptButtons(automation, "i'm following");
+        if (promptButtons.length > 1) {
+          await sendMessageWithPostbackButtons({
+            context: accessToken,
+            instagramAccountId: automation.instagramAccount.instagramId,
+            commentId: commentId,
+            postId: mediaId,
+            text: promptText,
+            buttons: promptButtons,
+          });
+        } else {
+          await sendPrivateReplyWithButton({
+            context: accessToken,
+            instagramAccountId: automation.instagramAccount.instagramId,
+            commentId: commentId,
+            text: promptText,
+            buttonTitle: automation.followPromptButtonLabel || "i'm following",
+            payload: `followcheck:${automation.id}`,
+            postId: mediaId,
+          });
+        }
+      } else if (automation.linkAsText && automation.trackedLinks.length > 0) {
+        await sendPrivateReply({
           context: accessToken,
           instagramAccountId: automation.instagramAccount.instagramId,
           commentId: commentId,
-          text: promptText,
-          buttonTitle: automation.followPromptButtonLabel || "i'm following",
-          payload: `followcheck:${automation.id}`,
+          message: renderLinkAsText(
+            automation.dmMessage,
+            commenterName,
+            automation.trackedLinks,
+            hashRecipientId(commenterId)
+          ),
           postId: mediaId,
         });
       } else if (automation.trackedLinks.length > 0) {
@@ -1067,6 +1559,11 @@ async function sendFollowRecheckAck({
 async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   const { instagramAccountId, userId, payload, fallback } = job.data;
 
+  // Answer buttons (and the follow prompt's second button) carry
+  // `answer:<automationId>:<index>`.
+  const answer = parseAnswerPayload(payload);
+  if (answer) return processAnswer(job, answer);
+
   const isFollowCheck = payload.startsWith("followcheck:");
   if (!isFollowCheck && !payload.startsWith("reveal:")) return;
   // The opening DM's button appends ":open" to the payload; the follow
@@ -1230,25 +1727,22 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       }
 
       const promptText = renderMessageWithoutLink({
-        message:
-          automation.followPromptMessage ||
-          "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
+        message: automation.followPromptMessage || DEFAULT_FOLLOW_PROMPT,
         commenterName,
       });
       try {
-        await sendPostbackOnce({
+        const sent = await sendPostbackOnce({
           operationId,
           send: () =>
-            sendDirectMessageWithButton({
+            sendFollowPromptDM({
               context: accessToken,
-              instagramAccountId: automation.instagramAccount.instagramId,
-              userId: userId,
+              automation,
+              userId,
               text: promptText,
-              buttonTitle:
-                automation.followPromptButtonLabel || "i'm following",
-              payload: `followcheck:${automation.id}`,
+              defaultLabel: "i'm following",
             }),
         });
+        if (sent) await scheduleFollowReminder(automation, userId, commenterName);
       } catch (error) {
         console.log(
           "[DM Worker] Failed to re-send follow prompt:",
@@ -1325,6 +1819,13 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
         },
       );
     }
+    await afterRevealDelivered({
+      context: accessToken,
+      automation,
+      userId,
+      commenterName,
+      operationId,
+    });
     await prisma.dmLog.upsert({
       where: {
         automationId_commentId: {
@@ -1415,6 +1916,19 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
     !automation.followUpMessage?.trim() ||
     automation.instagramAccount.instagramId !== instagramAccountId ||
     !hasInstagramCredentials(automation.instagramAccount)
+  ) {
+    return;
+  }
+
+  // ManyChat's "tag isn't new-build / freebie-only / refine" condition: anyone
+  // who already answered the question does not get the follow-up.
+  if (
+    automation.followUpSkipIfAnswered &&
+    (await hasContactTag(
+      automation.instagramAccountId,
+      userId,
+      answerTags(parseAnswerButtons(automation.answerButtons))
+    ))
   ) {
     return;
   }
@@ -1623,14 +2137,14 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
             "Almost there! Follow me and tap the button below to grab your link 💛",
           commenterName,
         });
-        await sendDirectMessageWithButton({
+        await sendFollowPromptDM({
           context: accessToken,
-          instagramAccountId: automation.instagramAccount.instagramId,
+          automation,
           userId: senderId,
           text: promptText,
-          buttonTitle: automation.followPromptButtonLabel || "I'm following ✅",
-          payload: `followcheck:${automation.id}`,
+          defaultLabel: "I'm following ✅",
         });
+        await scheduleFollowReminder(automation, senderId, commenterName);
       } else {
         await sendRevealDirectMessage({
           accessToken: accessToken,
@@ -1659,6 +2173,15 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
             }
           );
         }
+        await afterRevealDelivered({
+          context: accessToken,
+          automation,
+          userId: senderId,
+          commenterName,
+          operationId: createHash("sha256")
+            .update(`${automation.id}:${dedupeId}`)
+            .digest("hex"),
+        });
       }
 
       await prisma.dmLog.upsert({
@@ -1721,6 +2244,9 @@ async function dispatchJob(job: Job<DmQueueJob>): Promise<void> {
   }
   if (job.name === MESSAGE_JOB_NAME) {
     return processMessage(job as Job<ProcessMessageJob>);
+  }
+  if (job.name === FOLLOW_REMINDER_JOB_NAME) {
+    return processFollowReminder(job as Job<ProcessFollowReminderJob>);
   }
   return processComment(job as Job<ProcessCommentJob>);
 }
